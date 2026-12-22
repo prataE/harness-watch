@@ -87,7 +87,7 @@ fn nested_signal_kind_and_nullable_metadata() {
         json!({"type":"status_snapshot","raw_state":null,"waiting_for_approval":false,"pending_input_count":2,"reported_subagent_count":1,"context_used_pct":12.5}),
     ] {
         signal["kind"] = kind;
-        check::<NormalizedSignal>(signal.clone());
+        assert_eq!(check::<NormalizedSignal>(signal.clone()).model, None);
     }
 }
 
@@ -99,6 +99,7 @@ fn flat_event_envelope_for_snapshot_and_deltas() {
         "active_tool":{"name":"write_file","category":"edit"},"active_subagents":0,
         "updated_at":"2026-12-22T08:17:00.500Z"
     });
+    assert_eq!(check::<AgentNode>(child.clone()).model, None);
     for mut event in [
         json!({"type":"snapshot","nodes":[child]}),
         json!({"type":"node.updated","node":child,"prev_state":"thinking"}),

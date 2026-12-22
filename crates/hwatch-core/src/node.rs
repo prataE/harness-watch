@@ -48,6 +48,7 @@ impl Node {
                 pid_namespace: None,
                 pid: None,
                 cwd_name: None,
+                model: None,
                 state: Idle,
                 stale: false,
                 active_tool: None,
@@ -201,6 +202,15 @@ impl Node {
             self.start_id = s.process_start_id.or(self.start_id);
         } else if self.view.pid.is_none() && s.pid_namespace.is_some() {
             self.view.pid_namespace.clone_from(&s.pid_namespace);
+        }
+        if let Some(model) = &s.model
+            && (s.source == SignalSource::Hook
+                || (s.source == SignalSource::Statusline
+                    && self.view.model.is_none()
+                    && !self.hook_protected(s, config)))
+            && self.view.model.as_ref() != Some(model)
+        {
+            self.view.model = Some(model.clone());
         }
         if s.cwd_name.is_some() {
             self.view.cwd_name.clone_from(&s.cwd_name);

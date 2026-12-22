@@ -2,7 +2,10 @@ mod shim;
 use http_body_util::{BodyExt, Empty, Limited};
 use hwatch_connectors::{ConnectorRegistry, InstallOptions, repair_agy};
 use hwatch_hub::{DriftRepairHook, Hub, HubConfig, WatchClient};
-use hwatch_platform::{DaemonHost, NativePlatform, PathsProvider};
+use hwatch_platform::{
+    DaemonHost, NativePlatform, PathsProvider, PlatformError, ProcessInspector, ProcessLiveness,
+    SingletonGuard,
+};
 use hwatch_protocol::{AgentNode, HubRegistry, PROTOCOL_VERSION, WatchEvent, WatchEventKind};
 use hyper::{Request, body::Bytes, client::conn::http1};
 use hyper_util::rt::TokioIo;
@@ -28,6 +31,17 @@ fn registry(p: &NativePlatform) -> Result<HubRegistry> {
     Ok(r)
 }
 
+fn install_lock(p: &NativePlatform) -> std::result::Result<Box<dyn SingletonGuard>, PlatformError> {
+    let path = p.data_dir().join("install.lock");
+    for _ in 0..10 {
+        match p.acquire_singleton_lock(&path) {
+            Err(PlatformError::AlreadyRunning) => std::thread::sleep(Duration::from_millis(50)),
+            result => return result,
+        }
+    }
+    p.acquire_singleton_lock(&path)
+}
+
 struct AgyRepair(Arc<NativePlatform>);
 impl DriftRepairHook for AgyRepair {
     fn repair_if_needed(&self) -> io::Result<bool> {
@@ -35,9 +49,7 @@ impl DriftRepairHook for AgyRepair {
         if !p.install_state_path().is_file() {
             return Ok(false);
         }
-        let _guard = p
-            .acquire_singleton_lock(&p.data_dir().join("install.lock"))
-            .map_err(io::Error::other)?;
+        let _guard = install_lock(p).map_err(io::Error::other)?;
         repair_agy(p, p, &binary(p))
     }
 }
@@ -92,7 +104,7 @@ fn install(p: &NativePlatform, args: &[String]) -> Result<()> {
         None
     } else {
         fs::create_dir_all(p.data_dir())?;
-        Some(p.acquire_singleton_lock(&p.data_dir().join("install.lock"))?)
+        Some(install_lock(p)?)
     };
     if dry {
         println!("Dry run")
@@ -114,7 +126,15 @@ fn install(p: &NativePlatform, args: &[String]) -> Result<()> {
 }
 
 async fn snapshot(p: &NativePlatform) -> Result<WatchEvent> {
-    let port = registry(p)?.port;
+    let r = registry(p)?;
+    if let Some(ns) = &r.pid_namespace
+        && !ns.is_empty()
+        && ns == &p.pid_namespace_id()
+        && p.check_liveness(r.pid, None) == ProcessLiveness::Exited
+    {
+        return Err("daemon process exited".into());
+    }
+    let port = r.port;
     let stream = tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)).await?;
     let (mut tx, conn) = http1::handshake(TokioIo::new(stream)).await?;
     tokio::spawn(conn);
@@ -230,8 +250,9 @@ async fn run(cmd: &str, args: &[String], p: Arc<NativePlatform>) -> Result<()> {
         }
         "status" => {
             let event = tokio::time::timeout(Duration::from_secs(2), snapshot(&p))
-                .await?
-                .map_err(|e| format!("Hub offline or unavailable: {e}"))?;
+                .await
+                .map_err(|_| "Hub 未运行或不可用（连接超时）")?
+                .map_err(|e| format!("Hub 未运行或不可用（{e}）"))?;
             tree.show(event, json)?;
         }
         _ => return Err("usage: hwatch daemon|ensure-daemon|watch|status|shim|install".into()),

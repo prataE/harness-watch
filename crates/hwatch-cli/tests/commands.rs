@@ -304,3 +304,48 @@ fn upgrade_running_shared_executable() {
         fs::metadata(env!("CARGO_BIN_EXE_hwatch")).unwrap().len()
     );
 }
+
+#[test]
+fn installation_waits_for_short_lock_contention() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join(".harness-watch");
+    fs::create_dir(&dir).unwrap();
+    let file = fs::File::create(dir.join("install.lock")).unwrap();
+    file.lock().unwrap();
+    let child = cli(tmp.path(), "install agy")
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(120));
+    drop(file);
+    assert!(child.wait_with_output().unwrap().status.success());
+}
+
+#[test]
+fn stale_registry_and_timeout_are_readable() {
+    use hwatch_platform::{NativePlatform, ProcessInspector};
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join(".harness-watch");
+    fs::create_dir(&dir).unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut child = cli(tmp.path(), "status")
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    child.wait().unwrap();
+    let ns = NativePlatform::from_home(Some(tmp.path().to_owned()))
+        .unwrap()
+        .pid_namespace_id();
+    let mut r = json!({"schema_version":1,"protocol_version":1,"binary_version":"test","instance_id":"test","pid":pid,"pid_namespace":ns,"host":"127.0.0.1","port":listener.local_addr().unwrap().port(),"started_at":"test"});
+    for expected in ["daemon process exited", "连接超时"] {
+        fs::write(dir.join("hub.json"), r.to_string()).unwrap();
+        let out = cli(tmp.path(), "status --json").output().unwrap();
+        let msg = String::from_utf8(out.stderr).unwrap();
+        assert!(
+            !out.status.success() && msg.contains("Hub 未运行") && msg.contains(expected),
+            "{msg}"
+        );
+        r["pid_namespace"] = json!("foreign");
+    }
+}

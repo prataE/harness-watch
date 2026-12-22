@@ -22,6 +22,7 @@ fn signal(id: &str, t: u64, kind: NormalizedSignalKind) -> NormalizedSignal {
         root_session_id: None,
         parent_session_id: None,
         cwd_name: None,
+        model: None,
         execution_num: None,
         observed_at_ms: t,
         kind,
@@ -749,4 +750,47 @@ fn pid_reuse_removes_entire_tree_but_alive_active_nodes_persist() {
         }
     )));
     assert_eq!(e.node_count(), 0);
+}
+
+#[test]
+fn orchestrator_switches_while_thinking() {
+    let mut e = immediate();
+    let planner = "gemini-4-neon-high";
+    for (t, model) in [(1, planner), (2, "gemini-helium-high"), (3, planner)] {
+        let mut s = signal("r", t, TurnStarted);
+        s.model = Some(model.into());
+        assert!(e.apply(s,t).iter().any(|event| matches!(&event.kind,
+            WatchEventKind::NodeUpdated {node,..} if node.state == Thinking && node.model.as_deref() == Some(model))));
+    }
+    for (t, kind) in [(2, TurnStarted), (4, status(Some(Idle), false, 0))] {
+        let mut s = signal("r", t, kind);
+        s.model = Some("stale".into());
+        e.apply(s, 5);
+        assert_eq!(e.node(ROOT).unwrap().model.as_deref(), Some(planner));
+    }
+}
+
+#[test]
+fn statusline_model_only_fills_missing_evidence() {
+    let mut e = immediate();
+    let mut s = signal("r", 10000, status(Some(Thinking), false, 0));
+    s.model = Some("fresh".into());
+    e.apply(s, 10000);
+    assert_eq!(e.node(ROOT).unwrap().model.as_deref(), Some("fresh"));
+
+    let execution = "gemini-helium-high";
+    let mut hook = signal("r", 11000, TurnStarted);
+    hook.model = Some(execution.into());
+    e.apply(hook, 11000);
+    for (t, state, expected) in [(13001, Thinking, Thinking), (16001, Idle, Done)] {
+        if expected == Done {
+            assert_eq!(root(&mut e, 14000, stop()), Done);
+        }
+        let mut snapshot = signal("r", t, status(Some(state), false, 0));
+        snapshot.model = Some("Orchestrator (Neon)".into());
+        e.apply(snapshot, t);
+        let node = e.node(ROOT).unwrap();
+        assert_eq!(node.state, expected);
+        assert_eq!(node.model.as_deref(), Some(execution));
+    }
 }

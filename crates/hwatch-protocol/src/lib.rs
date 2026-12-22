@@ -92,6 +92,8 @@ pub struct NormalizedSignal {
     /// Opaque creation token, comparable only for the same PID and namespace.
     pub process_start_id: Option<u64>,
     pub cwd_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
     pub observed_at_ms: u64,
     pub execution_num: Option<u64>,
     pub kind: NormalizedSignalKind,
@@ -155,6 +157,8 @@ pub struct AgentNode {
     pub pid_namespace: Option<String>,
     pub pid: Option<u32>,
     pub cwd_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
     pub state: AgentState,
     pub stale: bool,
     pub active_tool: Option<ActiveTool>,
@@ -217,6 +221,8 @@ pub struct HubRegistry {
     pub binary_version: String,
     pub instance_id: String,
     pub pid: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid_namespace: Option<String>,
     pub host: String,
     pub port: u16,
     pub started_at: String,

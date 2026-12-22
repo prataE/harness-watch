@@ -133,6 +133,7 @@ impl Hub {
             binary_version: env!("CARGO_PKG_VERSION").into(),
             instance_id: Uuid::new_v4().to_string(),
             pid: std::process::id(),
+            pid_namespace: Some(platform.pid_namespace_id()).filter(|id| !id.is_empty()),
             host: addr.ip().to_string(),
             port: listener.local_addr()?.port(),
             started_at: timestamp(now_ms()),

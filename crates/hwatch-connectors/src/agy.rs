@@ -22,6 +22,14 @@ fn signal(
         schema_version: SCHEMA_VERSION,
         provider: "agy".into(),
         source,
+        model: match source {
+            SignalSource::Hook => text(&v["modelName"]),
+            SignalSource::Statusline => {
+                text(&v["model"]["id"]).or_else(|| text(&v["model"]["display_name"]))
+            }
+            _ => None,
+        }
+        .map(str::to_owned),
         host: ctx.host.clone(),
         pid_namespace: ctx.pid_namespace.clone(),
         session_id: id.into(),

@@ -3,13 +3,14 @@ use hwatch_protocol::{AgentState, NormalizedSignalKind as Kind, ToolCategory, Tu
 use serde_json::json;
 #[test]
 fn hook_metadata_only() {
-    let raw = json!({"conversationId":"child","rootConversationId":"root","cwd":"C:\\secret\\repo\\","toolCall":{"name":"run_command","args":{"value":"secret"}},"hookEventName":"PostToolUse","error":"secret"});
+    let raw = json!({"modelName":"gemini-helium-high","conversationId":"child","rootConversationId":"root","cwd":"C:\\secret\\repo\\","toolCall":{"name":"run_command","args":{"value":"secret"}},"hookEventName":"PostToolUse","error":"secret"});
     let signals = Agy
         .parse_hook(None, &raw.to_string(), &ParseContext::default())
         .unwrap();
     let s = &signals[0];
     assert_eq!(s.root_session_id.as_deref(), Some("root"));
     assert_eq!(s.parent_session_id, None);
+    assert_eq!(s.model.as_deref(), Some("gemini-helium-high"));
     assert_eq!(s.cwd_name.as_deref(), Some("repo"));
     assert!(!serde_json::to_string(s).unwrap().contains("secret"));
     assert!(matches!(
@@ -282,5 +283,20 @@ fn uninstall_after_probe_removal() {
             record["agy"]["statusline_command"],
             managed["statusLine"]["command"]
         );
+    }
+}
+
+#[test]
+fn statusline_model_priority() {
+    for (id, display, expected) in [
+        ("id", "name", Some("id")),
+        (" ", "name", Some("name")),
+        ("", " ", None),
+    ] {
+        let raw = json!({"conversation_id":"s","agent_state":"thinking","model":{"id":id,"display_name":display}});
+        let signals = Agy
+            .parse_statusline(&raw.to_string(), &ParseContext::default())
+            .unwrap();
+        assert_eq!(signals[0].model.as_deref(), expected);
     }
 }
