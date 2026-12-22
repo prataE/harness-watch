@@ -26,7 +26,8 @@ impl NativePlatform {
         Self::from_home(std::env::home_dir())
     }
 
-    fn from_home(home: Option<PathBuf>) -> Result<Self, PlatformError> {
+    /// Use an explicit absolute home directory without changing the process environment.
+    pub fn from_home(home: Option<PathBuf>) -> Result<Self, PlatformError> {
         let home = home
             .filter(|p| p.is_absolute())
             .ok_or(PlatformError::MissingHome)?;

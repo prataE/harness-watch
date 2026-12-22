@@ -311,10 +311,28 @@ checksum = "62d75c6c4b2ce8385bdbe2bd2355b3df6a50f75d42b18d460d05c6e094c025b3"
 [[package]]
 name = "hwatch-cli"
 version = "0.1.0"
+dependencies = [
+ "http-body-util",
+ "hwatch-connectors",
+ "hwatch-hub",
+ "hwatch-platform",
+ "hwatch-protocol",
+ "hyper",
+ "hyper-util",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
 
 [[package]]
 name = "hwatch-connectors"
 version = "0.1.0"
+dependencies = [
+ "hwatch-platform",
+ "hwatch-protocol",
+ "serde_json",
+ "tempfile",
+]
 
 [[package]]
 name = "hwatch-core"

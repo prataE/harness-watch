@@ -2,6 +2,13 @@ use crate::*;
 use std::os::unix::process::CommandExt;
 
 impl NativePlatform {
+    /// Run the trusted original status line verbatim. The caller configures its streams.
+    pub fn statusline_command(&self, command: &str) -> Command {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", command]);
+        cmd
+    }
+
     pub(crate) fn native_host_name() -> String {
         let mut name = [0u8; 256];
         // SAFETY: the buffer is writable for the supplied length.

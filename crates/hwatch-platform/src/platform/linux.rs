@@ -91,6 +91,27 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     #[test]
+    fn statusline_preserves_quoted_argument_and_piped_input() {
+        let dir = tempfile::tempdir().unwrap();
+        let native = NativePlatform::from_home(Some(dir.path().to_owned())).unwrap();
+        let mut child = native
+            .statusline_command(r#"printf '%s\n' 'value with spaces'; cat"#)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"{\"test\":1}\n")
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"value with spaces\n{\"test\":1}\n");
+    }
+
+    #[test]
     fn namespace_includes_time_namespace_when_available() {
         if let Ok(time) = fs::read_link("/proc/self/ns/time") {
             let id = NativePlatform::new().unwrap().pid_namespace_id();

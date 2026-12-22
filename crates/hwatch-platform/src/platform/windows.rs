@@ -26,6 +26,38 @@ use windows_sys::{
 pub use crate::NativePlatform as WindowsHookCommandBuilder;
 
 impl NativePlatform {
+    /// Expand the executable's home prefix and preserve the original shell arguments.
+    pub fn statusline_command(&self, command: &str) -> Command {
+        let mut cmd = Command::new("cmd.exe");
+        let expanded = self.expand_statusline_home(command);
+        let command = expanded.as_deref().unwrap_or(command);
+        // /S /C strips one outer pair of quotes. Preserve quotes inside the command.
+        cmd.args(["/D", "/S", "/C"])
+            .raw_arg(format!(r#""{command}""#))
+            .creation_flags(CREATE_NO_WINDOW);
+        cmd
+    }
+
+    fn expand_statusline_home(&self, command: &str) -> Option<String> {
+        let first = command.trim_start();
+        let quoted = first.starts_with('"');
+        let token = first.strip_prefix('"').unwrap_or(first);
+        let path = token
+            .strip_prefix("~/")
+            .or_else(|| token.strip_prefix("~\\"))?;
+        let (executable, args) = if quoted {
+            path.split_once('"')?
+        } else {
+            let end = path
+                .find([' ', '\t', '&', '|', '<', '>'])
+                .unwrap_or(path.len());
+            path.split_at(end)
+        };
+        let home = self.home.to_str()?.trim_end_matches(['/', '\\']);
+        let executable = executable.replace('/', "\\");
+        Some(format!(r#""{home}\{executable}"{args}"#))
+    }
+
     pub(crate) fn native_host_name() -> String {
         let mut buf = [0u16; 256];
         let mut len = buf.len() as u32;
@@ -257,6 +289,64 @@ impl HookCommandBuilder for NativePlatform {
 mod tests {
     use super::*;
     use windows_sys::Win32::System::JobObjects::{AssignProcessToJobObject, CreateJobObjectW};
+
+    #[test]
+    fn statusline_expands_only_leading_home_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home with spaces");
+        std::fs::create_dir_all(home.join("bin")).unwrap();
+        for script in ["test.cmd", "status line.cmd"] {
+            std::fs::write(home.join("bin").join(script), "@echo off\r\necho %~1\r\n").unwrap();
+        }
+        let native = NativePlatform::from_home(Some(home)).unwrap();
+        for command in [
+            r#"~/bin/test.cmd "~/argument with spaces""#,
+            r#"  ~\bin\test.cmd "~/argument with spaces""#,
+            r#""~/bin/status line.cmd" "~/argument with spaces""#,
+            r#""~\bin\status line.cmd" "~/argument with spaces""#,
+        ] {
+            let out = native.statusline_command(command).output().unwrap();
+            assert!(
+                out.status.success(),
+                "{command}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(out.stdout, b"~/argument with spaces\r\n");
+        }
+    }
+
+    #[test]
+    fn statusline_preserves_quoted_path_argument_and_piped_input() {
+        let dir = tempfile::tempdir().unwrap();
+        let native = NativePlatform::from_home(Some(dir.path().to_owned())).unwrap();
+        let script = dir.path().join("status line.cmd");
+        std::fs::write(
+            &script,
+            "@echo off\r\nset /p line=\r\necho %~1\r\necho %line%\r\n",
+        )
+        .unwrap();
+        let command = format!(r#""{}" "value with spaces""#, script.display());
+        let mut child = native
+            .statusline_command(&command)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"{\"test\":1}\r\n")
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(output.stdout, b"value with spaces\r\n{\"test\":1}\r\n");
+    }
 
     #[test]
     fn restricted_job_falls_back_and_reports_membership() {

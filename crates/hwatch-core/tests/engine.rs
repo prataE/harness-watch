@@ -404,6 +404,94 @@ fn lifecycle_and_stop_matrix() {
 }
 
 #[test]
+fn tool_error_does_not_end_a_continuing_root_turn() {
+    let mut e = immediate();
+    let mut ongoing = signal(
+        "r",
+        1,
+        TurnFinished {
+            reason: TurnEndReason::NoToolCall,
+            has_error: false,
+            fully_idle: false,
+            continuation_active: true,
+        },
+    );
+    ongoing.execution_num = Some(2);
+    e.apply(ongoing, 1);
+    let failed_tool = ToolFinished {
+        tool_name: "test".into(),
+        tool_category: ToolCategory::Read,
+        ok: false,
+    };
+    assert_eq!(root(&mut e, 2, failed_tool), Error);
+    assert_eq!(root(&mut e, 3, TurnStarted), Thinking);
+    let mut end = signal("r", 4, stop());
+    end.execution_num = Some(1);
+    assert!(e.apply(end.clone(), 4).is_empty());
+    assert_eq!(e.node(ROOT).unwrap().state, Thinking);
+    end.observed_at_ms = 5;
+    end.execution_num = Some(2);
+    assert_eq!(e.apply(end, 5)[0].global_state, Done);
+}
+
+#[test]
+fn repeated_invocation_does_not_reset_continuation_retry_number() {
+    for observed_start in [true, false] {
+        let mut e = immediate();
+        if observed_start {
+            root(&mut e, 0, TurnStarted);
+        }
+        let mut ongoing = signal(
+            "r",
+            1,
+            TurnFinished {
+                reason: TurnEndReason::NoToolCall,
+                has_error: false,
+                fully_idle: false,
+                continuation_active: true,
+            },
+        );
+        ongoing.execution_num = Some(2);
+        e.apply(ongoing, 1);
+        assert_eq!(root(&mut e, 2, TurnStarted), Thinking);
+        let mut end = signal("r", 3, stop());
+        end.execution_num = Some(1);
+        assert!(e.apply(end.clone(), 3).is_empty());
+        assert_eq!(e.node(ROOT).unwrap().state, Thinking);
+        end.observed_at_ms = 4;
+        end.execution_num = Some(2);
+        assert_eq!(e.apply(end, 4)[0].global_state, Done);
+    }
+}
+
+#[test]
+fn idle_non_success_stops_end_activity_without_reporting_completion() {
+    for reason in [
+        TurnEndReason::Other,
+        TurnEndReason::BudgetExhausted,
+        TurnEndReason::StepLimit,
+    ] {
+        let mut e = immediate();
+        root(&mut e, 0, TurnStarted);
+        let mut end = signal(
+            "r",
+            1,
+            TurnFinished {
+                reason,
+                has_error: false,
+                fully_idle: true,
+                continuation_active: false,
+            },
+        );
+        end.execution_num = Some(2);
+        assert_eq!(e.apply(end, 1)[0].global_state, Idle);
+        let mut start = signal("r", 2, TurnStarted);
+        start.execution_num = Some(0);
+        assert_eq!(e.apply(start, 2)[0].global_state, Thinking);
+    }
+}
+
+#[test]
 fn retry_gate_expires_on_turn_boundary_and_requires_confirmed_turn() {
     let mut e = immediate();
     let mut send = |at, kind, execution_num| {
@@ -418,8 +506,10 @@ fn retry_gate_expires_on_turn_boundary_and_requires_confirmed_turn() {
     assert_eq!(send(4, tool(), 7), Thinking);
     assert_eq!(send(4, tool(), 9), ToolUse);
     assert_eq!(send(5, stop(), 6), ToolUse);
-    assert_eq!(send(6, TurnStarted, 0), Thinking);
-    assert_eq!(send(7, stop(), 0), Done);
+    assert_eq!(send(6, TurnStarted, 0), ToolUse);
+    assert_eq!(send(7, stop(), 9), Done);
+    assert_eq!(send(8, TurnStarted, 0), Thinking);
+    assert_eq!(send(9, stop(), 0), Done);
 }
 
 #[test]

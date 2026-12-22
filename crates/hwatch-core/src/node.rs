@@ -92,6 +92,21 @@ impl Node {
     // Evaluate before recording this observation so admission and reduction agree.
     fn starts_turn(&self, s: &NormalizedSignal, config: &EngineConfig) -> bool {
         if matches!(s.kind, Signal::TurnStarted) {
+            // A tool error may be followed by another invocation in the same turn.
+            return self.turn_epoch == 0
+                || self.root_turn_ended
+                || matches!(self.state, Idle | Done);
+        }
+        // A continuation is also evidence of an active turn when its start was missed.
+        if self.turn_epoch == 0
+            && matches!(
+                s.kind,
+                Signal::TurnFinished {
+                    continuation_active: true,
+                    ..
+                }
+            )
+        {
             return true;
         }
         if !self.root_turn_ended {
