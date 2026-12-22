@@ -1,0 +1,22 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/hwatch-protocol",
+    "crates/hwatch-platform",
+    "crates/hwatch-core",
+    "crates/hwatch-connectors",
+    "crates/hwatch-hub",
+    "crates/hwatch-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace.dependencies]
+hwatch-protocol = { path = "crates/hwatch-protocol" }
+hwatch-platform = { path = "crates/hwatch-platform" }
+hwatch-core = { path = "crates/hwatch-core" }
+hwatch-connectors = { path = "crates/hwatch-connectors" }
+hwatch-hub = { path = "crates/hwatch-hub" }

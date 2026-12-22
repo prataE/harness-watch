@@ -1,0 +1,9 @@
+[package]
+name = "hwatch-cli"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "hwatch"
+path = "src/main.rs"

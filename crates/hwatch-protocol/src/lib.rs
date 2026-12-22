@@ -1,0 +1,1 @@
+//! hwatch-protocol workspace placeholder.

@@ -1,0 +1,1 @@
+//! hwatch-hub workspace placeholder.

@@ -1,0 +1,1 @@
+//! hwatch-core workspace placeholder.
