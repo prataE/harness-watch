@@ -101,7 +101,7 @@ Connector 将各 Harness 的原始输入归一化为统一的 `NormalizedSignal`
   "root_session_id": null,
   "parent_session_id": null,
   "pid": 18420,
-  "process_start_ms": 1766391000123,
+  "process_start_id": 1766391000123,
   "cwd_name": "harness-watch",
   "observed_at_ms": 1766391420500,
   "execution_num": null,
@@ -225,8 +225,8 @@ pub trait ProcessInspector: Send + Sync {
     /// 返回当前平台独立的进程命名空间标识（如 `windows:<machine-guid>`、`linux:<boot-id>:<pid-ns-inode>`、`macos:<boot-uuid>`）
     /// 用于区分宿主机与 WSL/容器，避免同名主机间误判 PID 归属
     fn pid_namespace_id(&self) -> String;
-    /// 检查同命名空间本地进程存活态；若提供 expected_start_ms 则校验防 PID 复用误判
-    fn check_liveness(&self, pid: u32, expected_start_ms: Option<u64>) -> ProcessLiveness;
+    /// 检查同命名空间本地进程存活态；若提供 expected_start_id 则校验防 PID 复用误判
+    fn check_liveness(&self, pid: u32, expected_start_id: Option<u64>) -> ProcessLiveness;
     /// 查询当前进程或指定 PID 的基础信息（含父进程 PID 与启动时间戳）
     fn inspect(&self, pid: u32) -> Option<ProcessInfo>;
     /// 获取当前进程及祖先链，供 shim 反查所属 Harness 进程 PID
@@ -426,7 +426,7 @@ needs_attention > error > tool_use > delegating > thinking > done > idle
 
 ### 6.5 看门狗与僵尸回收（Reconciler）
 Hub 后台定时器每 `5s` 驱动一次 `Engine::reconcile(now, inspector)`，严格区分**已证实退出**与**观测过期**：
-1. **同进程命名空间存活检查**：从 `inspector.pid_namespace_id()` 获取本地进程命名空间 ID；**仅当 `node.pid_namespace.as_deref() == Some(local_pid_ns)` 且携带 `pid` 时**，调用 `ProcessInspector::check_liveness(pid, process_start_ms)`：
+1. **同进程命名空间存活检查**：从 `inspector.pid_namespace_id()` 获取本地进程命名空间 ID；**仅当 `node.pid_namespace.as_deref() == Some(local_pid_ns)` 且携带 `pid` 时**，调用 `ProcessInspector::check_liveness(pid, process_start_id)`：
    - 返回 `ProcessLiveness::Exited` → 已证实退出，立即发出 `node.removed (process_exited)` 并清理其挂靠的子代理节点；
    - `pid_namespace` 不匹配/缺失（如 WSL 沿用 Windows 主机名转发而来的事件）或返回 `ProcessLiveness::Unknown` → **跳过本地 PID 回收，绝不误杀活跃节点**，转入下方观测过期逻辑。
 2. **观测过期标记（不伪造 `idle`）**：
