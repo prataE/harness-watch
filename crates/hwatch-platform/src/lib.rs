@@ -204,7 +204,15 @@ fn command_path(executable: &Path) -> Result<&str, PlatformError> {
 }
 
 pub trait SingletonGuard: Send + Sync {}
-impl SingletonGuard for File {}
+struct FileGuard(File);
+impl SingletonGuard for FileGuard {}
+impl Drop for FileGuard {
+    fn drop(&mut self) {
+        // A concurrent fork may hold a duplicate until exec. Release the lock now,
+        // before closing our handle, so a replacement daemon can acquire it.
+        let _ = self.0.unlock();
+    }
+}
 pub type ShutdownReceiver = mpsc::Receiver<()>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -241,7 +249,7 @@ impl DaemonHost for NativePlatform {
             .write(true)
             .open(lock_path)?;
         match file.try_lock() {
-            Ok(()) => Ok(Box::new(file)),
+            Ok(()) => Ok(Box::new(FileGuard(file))),
             Err(TryLockError::WouldBlock) => Err(PlatformError::AlreadyRunning),
             Err(TryLockError::Error(error)) => Err(error.into()),
         }

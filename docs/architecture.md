@@ -458,7 +458,7 @@ Hub 后台定时器每 `5s` 驱动一次 `Engine::reconcile(now, inspector)`，�
   - 当 `~/.harness-watch/install-state.json` 标记某 Harness（如 `agy`）已纳管时，Hub 启动及周期巡检 `settings.json`；
   - 若 `statusLine.command` 已被第三方插件改写为非 `hwatch` 命令，自动将新命令备份进 `chains.json` 并原子写回 `hwatch ... --chain-profile <id>` 完成无损串接修复；
   - 若发现已是 `hwatch` 自身则幂等跳过（防套娃）；
-  - **防死循环熔断器**：若 `60s` 内连续触发超过 `3` 次自动修复，立即熔断暂停自动覆写并输出告警日志，避免与抢写配置的外部插件死循环冲突。
+  - **防死循环熔断器**：若 `60s` 内连续触发 `3` 次自动修复，立即熔断暂停自动覆写并输出告警日志，避免与抢写配置的外部插件死循环冲突。
 
 ### 7.2 `hwatch-cli` 子命令规划
 | 子命令 | 职责 |

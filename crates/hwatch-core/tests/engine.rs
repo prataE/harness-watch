@@ -1,0 +1,662 @@
+use AgentState::*;
+use NormalizedSignalKind::*;
+use hwatch_core::*;
+use hwatch_platform::{ProcessInfo, ProcessLiveness, mock::MockPlatform};
+use hwatch_protocol::*;
+
+const ROOT: &str = "test:host:r";
+fn signal(id: &str, t: u64, kind: NormalizedSignalKind) -> NormalizedSignal {
+    NormalizedSignal {
+        schema_version: 1,
+        provider: "test".into(),
+        host: "host".into(),
+        source: if matches!(kind, StatusSnapshot { .. }) {
+            SignalSource::Statusline
+        } else {
+            SignalSource::Hook
+        },
+        session_id: id.into(),
+        pid_namespace: Some("mock:local".into()),
+        pid: Some(10),
+        process_start_id: None,
+        root_session_id: None,
+        parent_session_id: None,
+        cwd_name: None,
+        execution_num: None,
+        observed_at_ms: t,
+        kind,
+    }
+}
+fn status(state: Option<AgentState>, waiting: bool, count: u32) -> NormalizedSignalKind {
+    StatusSnapshot {
+        raw_state: state,
+        waiting_for_approval: waiting,
+        pending_input_count: 3,
+        reported_subagent_count: count,
+        context_used_pct: Some(22.5),
+    }
+}
+fn stop() -> NormalizedSignalKind {
+    TurnFinished {
+        reason: TurnEndReason::NoToolCall,
+        has_error: false,
+        fully_idle: true,
+        continuation_active: false,
+    }
+}
+fn tool() -> NormalizedSignalKind {
+    ToolStarted {
+        tool_name: "test".into(),
+        tool_category: ToolCategory::Read,
+    }
+}
+fn root(e: &mut Engine, t: u64, kind: NormalizedSignalKind) -> AgentState {
+    e.apply(signal("r", t, kind), t);
+    e.node(ROOT).unwrap().state
+}
+fn immediate() -> Engine {
+    Engine::new(EngineConfig {
+        min_hold_ms: 0,
+        ..Default::default()
+    })
+}
+
+#[test]
+fn approval_clears_without_dismissing_unrelated_input() {
+    let mut e = Engine::default();
+    root(&mut e, 0, TurnStarted);
+    assert_eq!(root(&mut e, 1, status(None, true, 0)), NeedsAttention);
+    assert_eq!(root(&mut e, 2, status(None, false, 0)), Thinking);
+    root(
+        &mut e,
+        3,
+        AttentionRequired {
+            reason: AttentionReason::UserInput,
+        },
+    );
+    assert_eq!(root(&mut e, 3000, status(None, false, 0)), NeedsAttention);
+    let updated = e.apply(signal("r", 3001, status(None, true, 0)), 3001);
+    assert!(matches!(
+        updated.last().unwrap().kind,
+        WatchEventKind::AttentionRequired {
+            reason: AttentionReason::Approval,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn child_retry_numbers_never_suppress_a_parent_finish() {
+    let mut e = immediate();
+    let mut child = signal("c", 1, TurnStarted);
+    child.root_session_id = Some("r".into());
+    child.parent_session_id = Some("middle".into());
+    e.apply(child.clone(), 1);
+    child.kind = tool();
+    child.execution_num = Some(9);
+    child.observed_at_ms = 2;
+    e.apply(child, 2);
+    let mut end = signal(
+        "r",
+        3,
+        SubagentFinished {
+            child_id: "c".into(),
+            ok: true,
+        },
+    );
+    end.execution_num = Some(0);
+    let events = e.apply(end, 3);
+    assert!(events.iter().any(|v|matches!(&v.kind, WatchEventKind::SubagentFinished{parent_id:Some(p),..} if p=="test:host:middle")));
+    assert_eq!(e.node(ROOT).unwrap().active_subagents, 0);
+}
+
+#[test]
+fn new_activity_after_terminal_stop_resets_retry_gate_even_without_turn_start() {
+    for activity in [
+        tool(),
+        ToolFinished {
+            tool_name: "test".into(),
+            tool_category: ToolCategory::Read,
+            ok: true,
+        },
+        status(Some(Thinking), false, 0),
+        status(Some(ToolUse), false, 0),
+    ] {
+        let mut e = immediate();
+        root(&mut e, 0, TurnStarted);
+        let mut end = signal("r", 1, stop());
+        end.execution_num = Some(8);
+        e.apply(end.clone(), 1);
+        let mut next = signal("r", 2, activity);
+        next.execution_num = Some(0);
+        e.apply(next, 2);
+        assert!(matches!(e.node(ROOT).unwrap().state, Thinking | ToolUse));
+        end.observed_at_ms = 3;
+        end.execution_num = Some(0);
+        assert_eq!(e.apply(end, 3)[0].global_state, Done);
+    }
+    // A tool without its own retry number must also invalidate the previous turn.
+    let mut e = immediate();
+    root(&mut e, 0, TurnStarted);
+    let mut end = signal("r", 1, stop());
+    end.execution_num = Some(8);
+    e.apply(end.clone(), 1);
+    assert_eq!(root(&mut e, 2, tool()), ToolUse);
+    end.observed_at_ms = 3;
+    end.execution_num = Some(0);
+    assert_eq!(e.apply(end, 3)[0].global_state, Done);
+}
+
+#[test]
+fn inferred_turn_keeps_first_tool_execution_number() {
+    let mut e = immediate();
+    root(&mut e, 0, TurnStarted);
+    let mut end = signal("r", 1, stop());
+    end.execution_num = Some(8);
+    e.apply(end.clone(), 1);
+    let mut next = signal("r", 2, tool());
+    next.execution_num = Some(2);
+    e.apply(next, 2);
+    assert_eq!(e.node(ROOT).unwrap().state, ToolUse);
+    end.observed_at_ms = 3;
+    end.execution_num = Some(1);
+    assert!(e.apply(end.clone(), 3).is_empty());
+    assert_eq!(e.node(ROOT).unwrap().state, ToolUse);
+    end.observed_at_ms = 4;
+    end.execution_num = Some(2);
+    assert_eq!(e.apply(end, 4)[0].global_state, Done);
+}
+
+#[test]
+fn incomplete_stop_keeps_same_turn_retry_gate() {
+    for (fully_idle, continuation_active) in [(false, false), (true, true), (false, true)] {
+        let mut e = immediate();
+        root(&mut e, 0, TurnStarted);
+        let mut end = signal(
+            "r",
+            1,
+            TurnFinished {
+                reason: TurnEndReason::NoToolCall,
+                has_error: false,
+                fully_idle,
+                continuation_active,
+            },
+        );
+        end.execution_num = Some(2);
+        e.apply(end, 1);
+        let mut late = signal("r", 2, tool());
+        late.execution_num = Some(1);
+        assert!(e.apply(late, 2).is_empty());
+        assert_eq!(e.node(ROOT).unwrap().state, Thinking);
+    }
+}
+
+#[test]
+fn delegating_root_restarts_from_fresh_activity_snapshot() {
+    for state in [Thinking, ToolUse] {
+        let mut e = immediate();
+        root(&mut e, 0, TurnStarted);
+        root(
+            &mut e,
+            1,
+            SubagentSpawned {
+                child_id: "c".into(),
+                role_hint: None,
+            },
+        );
+        let mut end = signal("r", 2, stop());
+        end.execution_num = Some(8);
+        e.apply(end.clone(), 2);
+        assert_eq!(e.node(ROOT).unwrap().state, Delegating);
+        assert_eq!(
+            root(&mut e, 2001, status(Some(state), false, 0)),
+            Delegating
+        );
+        assert_eq!(root(&mut e, 2002, status(Some(state), false, 0)), state);
+        end.observed_at_ms = 2003;
+        end.execution_num = Some(0);
+        assert!(!e.apply(end, 2003).is_empty());
+        assert_eq!(e.node(ROOT).unwrap().state, Delegating);
+        assert_eq!(
+            root(
+                &mut e,
+                2004,
+                SubagentFinished {
+                    child_id: "c".into(),
+                    ok: true
+                }
+            ),
+            Done
+        );
+    }
+}
+
+#[test]
+fn delegating_root_starts_fresh_after_stop_even_when_turn_start_is_missing() {
+    for activity in [
+        tool(),
+        ToolFinished {
+            tool_name: "test".into(),
+            tool_category: ToolCategory::Read,
+            ok: true,
+        },
+    ] {
+        let mut e = immediate();
+        root(&mut e, 0, TurnStarted);
+        root(
+            &mut e,
+            1,
+            SubagentSpawned {
+                child_id: "c".into(),
+                role_hint: None,
+            },
+        );
+        let mut end = signal("r", 2, stop());
+        end.execution_num = Some(8);
+        e.apply(end.clone(), 2);
+        assert_eq!(e.node(ROOT).unwrap().state, Delegating);
+
+        let mut next = signal("r", 3, activity);
+        if matches!(next.kind, ToolFinished { .. }) {
+            next.execution_num = Some(0);
+        }
+        assert!(!e.apply(next, 3).is_empty());
+        end.execution_num = Some(0);
+        end.observed_at_ms = 4;
+        assert!(!e.apply(end, 4).is_empty());
+        assert_eq!(e.node(ROOT).unwrap().state, Delegating);
+        assert_eq!(
+            root(
+                &mut e,
+                5,
+                SubagentFinished {
+                    child_id: "c".into(),
+                    ok: true
+                }
+            ),
+            Done
+        );
+    }
+}
+
+#[test]
+fn protected_snapshot_cannot_finish_a_delegating_root() {
+    let mut e = immediate();
+    assert_eq!(root(&mut e, 0, status(Some(Idle), false, 1)), Delegating);
+    assert_eq!(root(&mut e, 1, stop()), Delegating);
+    for t in [2, 2000] {
+        assert_eq!(root(&mut e, t, status(Some(Idle), false, 0)), Delegating);
+        assert_eq!(e.node(ROOT).unwrap().active_subagents, 1);
+        assert_eq!(e.telemetry(ROOT).unwrap().reported_subagent_count, 1);
+    }
+    assert_eq!(root(&mut e, 2001, status(Some(Idle), false, 0)), Done);
+    assert_eq!(e.node(ROOT).unwrap().active_subagents, 0);
+}
+
+#[test]
+fn lost_child_cannot_confirm_completion() {
+    for (live, reason) in [
+        (ProcessLiveness::Exited, RemovalReason::ProcessExited),
+        (ProcessLiveness::Unknown, RemovalReason::StaleTimeout),
+    ] {
+        let mut pal = MockPlatform::new("test");
+        pal.liveness.insert(11, live);
+        pal.liveness.insert(10, ProcessLiveness::Alive);
+        let mut e = immediate();
+        let mut child = signal("c", 0, TurnStarted);
+        child.pid = Some(11);
+        child.root_session_id = Some("r".into());
+        e.apply(child, 0);
+        assert_eq!(root(&mut e, 1_799_999, stop()), Delegating);
+        let events = e.reconcile(1_800_000, &pal);
+        assert!(
+            events
+                .iter()
+                .any(|ev| matches!(ev.kind,WatchEventKind::NodeRemoved{reason:r,..} if r==reason))
+        );
+        assert!(events.iter().all(|ev| ev.global_state != Done));
+        assert_eq!(e.node(ROOT).unwrap().state, Idle);
+        assert_eq!(e.node(ROOT).unwrap().active_subagents, 0);
+    }
+}
+
+#[test]
+fn late_idle_count_cannot_break_done_or_hook_protection() {
+    let mut e = immediate();
+    root(&mut e, 0, stop());
+    for at in [1, 2001, 4999] {
+        assert_eq!(root(&mut e, at, status(Some(Idle), false, 2)), Done);
+        assert_eq!(e.node(ROOT).unwrap().active_subagents, 0);
+    }
+    assert_eq!(root(&mut e, 5001, status(Some(Idle), false, 2)), Delegating);
+    let mut e = immediate();
+    root(
+        &mut e,
+        0,
+        ToolFinished {
+            tool_name: "test".into(),
+            tool_category: ToolCategory::Read,
+            ok: false,
+        },
+    );
+    assert_eq!(root(&mut e, 1, status(Some(Idle), false, 2)), Error);
+    assert_eq!(e.node(ROOT).unwrap().active_subagents, 0);
+    assert_eq!(root(&mut e, 2, status(Some(Idle), true, 2)), NeedsAttention);
+}
+
+#[test]
+fn utc_timestamps() {
+    assert_eq!(timestamp(0), "1970-01-01T00:00:00.000Z");
+    assert_eq!(timestamp(951782400123), "2000-02-29T00:00:00.123Z");
+    assert_eq!(timestamp(u64::MAX), "9999-12-31T23:59:59.999Z");
+}
+
+#[test]
+fn lifecycle_and_stop_matrix() {
+    let mut e = immediate();
+    assert_eq!(root(&mut e, 0, SessionStarted), Idle);
+    assert_eq!(root(&mut e, 1, TurnStarted), Thinking);
+    assert_eq!(root(&mut e, 2, tool()), ToolUse);
+    assert_eq!(
+        e.node(ROOT).unwrap().active_tool.as_ref().unwrap().category,
+        ToolCategory::Read
+    );
+    for ok in [true, false] {
+        assert_eq!(
+            root(
+                &mut e,
+                3,
+                ToolFinished {
+                    tool_name: "test".into(),
+                    tool_category: ToolCategory::Read,
+                    ok
+                }
+            ),
+            if ok { Thinking } else { Error }
+        );
+        assert!(e.node(ROOT).unwrap().active_tool.is_none());
+    }
+    use TurnEndReason as R;
+    for (reason, has_error, fully_idle, continuation_active, state) in [
+        (R::NoToolCall, false, true, false, Done),
+        (R::Error, false, true, false, Error),
+        (R::NoToolCall, true, true, false, Error),
+        (R::UserCanceled, false, false, true, Idle),
+        (R::NoToolCall, false, false, false, Thinking),
+        (R::NoToolCall, false, true, true, Thinking),
+        (R::BudgetExhausted, false, true, false, Idle),
+        (R::StepLimit, false, true, false, Idle),
+    ] {
+        assert_eq!(
+            root(
+                &mut e,
+                4,
+                TurnFinished {
+                    reason,
+                    has_error,
+                    fully_idle,
+                    continuation_active
+                }
+            ),
+            state
+        );
+    }
+}
+
+#[test]
+fn retry_gate_expires_on_turn_boundary_and_requires_confirmed_turn() {
+    let mut e = immediate();
+    let mut send = |at, kind, execution_num| {
+        let mut s = signal("r", at, kind);
+        s.execution_num = Some(execution_num);
+        e.apply(s, at);
+        e.node(ROOT).unwrap().state
+    };
+    assert_eq!(send(1, tool(), 8), ToolUse);
+    assert_eq!(send(2, stop(), 0), Done);
+    assert_eq!(send(3, TurnStarted, 9), Thinking);
+    assert_eq!(send(4, tool(), 7), Thinking);
+    assert_eq!(send(4, tool(), 9), ToolUse);
+    assert_eq!(send(5, stop(), 6), ToolUse);
+    assert_eq!(send(6, TurnStarted, 0), Thinking);
+    assert_eq!(send(7, stop(), 0), Done);
+}
+
+#[test]
+fn hook_ties_fresh_approval_and_done_hold() {
+    let mut e = Engine::default();
+    assert_eq!(root(&mut e, 10, TurnStarted), Thinking);
+    assert_eq!(root(&mut e, 20, status(Some(Idle), false, 0)), Thinking);
+    assert_eq!(root(&mut e, 21, stop()), Done);
+    for t in [20, 21] {
+        assert!(
+            e.apply(signal("r", t, status(None, true, 0)), 22)
+                .is_empty()
+        );
+    }
+    assert_eq!(root(&mut e, 4000, status(Some(Idle), false, 0)), Done);
+    assert!(e.tick(5020).is_empty());
+    assert_eq!(e.tick(5021)[0].global_state, Idle);
+    assert_eq!(root(&mut e, 5100, stop()), Done);
+    assert_eq!(
+        root(&mut e, 5110, status(Some(Thinking), false, 0)),
+        Thinking
+    );
+    let ev = e.apply(signal("r", 5120, status(None, true, 0)), 5120);
+    assert!(matches!(
+        ev.last().unwrap().kind,
+        WatchEventKind::AttentionRequired {
+            reason: AttentionReason::Approval,
+            ..
+        }
+    ));
+    assert_eq!(ev[0].global_state, NeedsAttention);
+    assert_eq!(root(&mut e, 5130, stop()), Done);
+    assert_eq!(root(&mut e, 5140, status(None, true, 0)), NeedsAttention);
+    assert_eq!(root(&mut e, 5150, TurnStarted), Thinking);
+    assert_eq!(root(&mut e, 7150, status(Some(Idle), false, 0)), Idle);
+}
+
+#[test]
+fn debounce_coalesces_without_delaying_attention_or_error() {
+    let mut e = Engine::default();
+    root(&mut e, 0, TurnStarted);
+    assert!(e.apply(signal("r", 10, tool()), 10).is_empty());
+    assert!(e.tick(1199).is_empty());
+    assert_eq!(e.tick(1200)[0].global_state, ToolUse);
+    assert_eq!(root(&mut e, 1210, TurnStarted), ToolUse);
+    assert_eq!(root(&mut e, 1220, status(None, true, 0)), NeedsAttention);
+    assert_eq!(root(&mut e, 1230, TurnStarted), Thinking);
+    assert_eq!(
+        root(
+            &mut e,
+            1240,
+            ToolFinished {
+                tool_name: "test".into(),
+                tool_category: ToolCategory::Read,
+                ok: false
+            }
+        ),
+        Error
+    );
+    assert!(e.tick(3000).is_empty());
+}
+
+#[test]
+fn two_tracks_do_not_double_count_or_invent_children() {
+    let mut e = immediate();
+    assert_eq!(root(&mut e, 1, status(None, false, 2)), Delegating);
+    assert_eq!(e.node_count(), 1);
+    assert_eq!(e.telemetry(ROOT).unwrap().pending_input_count, 3);
+    let mut child = signal("c", 2, TurnStarted);
+    child.root_session_id = Some("r".into());
+    let events = e.apply(child.clone(), 2);
+    assert!(events.iter().any(|v|matches!(&v.kind,WatchEventKind::SubagentSpawned{parent_id:None,child,..} if child.root_id.as_deref()==Some(ROOT))));
+    assert_eq!(e.node(ROOT).unwrap().active_subagents, 2);
+    root(&mut e, 3, status(None, false, 0));
+    assert_eq!(e.node(ROOT).unwrap().active_subagents, 1);
+    assert!(
+        e.apply(
+            signal(
+                "r",
+                4,
+                SubagentFinished {
+                    child_id: "missing".into(),
+                    ok: true
+                }
+            ),
+            4
+        )
+        .is_empty()
+    );
+    assert_eq!(root(&mut e, 5, stop()), Delegating);
+    child.kind = stop();
+    child.observed_at_ms = 6;
+    let events = e.apply(child, 6);
+    assert!(
+        events
+            .iter()
+            .any(|v| matches!(&v.kind, WatchEventKind::SubagentFinished { ok: true, .. }))
+    );
+    assert_eq!(e.node(ROOT).unwrap().state, Done);
+    assert_eq!(e.node(ROOT).unwrap().active_subagents, 0);
+}
+
+#[test]
+fn new_turn_resets_completion_and_explicit_child_removal() {
+    let mut e = immediate();
+    assert_eq!(
+        root(
+            &mut e,
+            0,
+            SubagentSpawned {
+                child_id: "c".into(),
+                role_hint: None
+            }
+        ),
+        Delegating
+    );
+    assert_eq!(root(&mut e, 1, stop()), Delegating);
+    assert_eq!(root(&mut e, 2, TurnStarted), Thinking);
+    assert_eq!(
+        root(
+            &mut e,
+            3,
+            ToolFinished {
+                tool_name: "test".into(),
+                tool_category: ToolCategory::Read,
+                ok: true
+            }
+        ),
+        Delegating
+    );
+    assert_eq!(
+        root(
+            &mut e,
+            4,
+            SubagentFinished {
+                child_id: "c".into(),
+                ok: true
+            }
+        ),
+        Idle
+    );
+    assert_eq!(e.node_count(), 1);
+}
+
+#[test]
+fn arbitration_prefers_fresh_then_configured_priority_then_recency() {
+    let pal = MockPlatform::new("test");
+    let mut e = Engine::default();
+    root(&mut e, 0, status(None, true, 0));
+    e.apply(signal("b", 299999, tool()), 299999);
+    assert_eq!(e.snapshot(299999).global_state, NeedsAttention);
+    e.reconcile(300000, &pal);
+    assert_eq!(e.snapshot(300000).global_state, ToolUse);
+    e.reconcile(420000, &pal);
+    let all = e.snapshot(420000);
+    assert!(all.global_stale);
+    assert_eq!(all.global_state, NeedsAttention);
+    assert_eq!(root(&mut e, 421000, TurnStarted), Thinking);
+    assert!(!e.snapshot(421000).global_stale);
+    let mut e = Engine::new(EngineConfig {
+        priority: vec![Thinking, ToolUse],
+        ..Default::default()
+    });
+    root(&mut e, 0, TurnStarted);
+    e.apply(signal("b", 1, tool()), 1);
+    assert_eq!(e.snapshot(1).global_state, Thinking);
+    e.apply(signal("c", 2, TurnStarted), 2);
+    assert_eq!(
+        e.snapshot(2).primary_node_id.as_deref(),
+        Some("test:host:c")
+    );
+}
+
+#[test]
+fn watchdog_checks_namespace_and_never_invents_idle() {
+    let mut pal = MockPlatform::new("test");
+    pal.liveness.insert(10, ProcessLiveness::Exited);
+    let mut e = Engine::default();
+    for (id, ns) in [("a", None), ("b", Some("other")), ("c", Some(""))] {
+        let mut s = signal(id, 0, tool());
+        s.pid_namespace = ns.map(String::from);
+        e.apply(s, 0);
+    }
+    assert!(e.reconcile(119999, &pal).is_empty());
+    let stale = e.reconcile(120000, &pal);
+    assert_eq!(stale.len(), 3);
+    assert!(
+        stale
+            .iter()
+            .all(|ev| ev.global_stale && ev.global_state == ToolUse)
+    );
+    let removed = e.reconcile(1800000, &pal);
+    assert_eq!(removed.len(), 3);
+    assert!(removed.iter().all(|ev| matches!(
+        ev.kind,
+        WatchEventKind::NodeRemoved {
+            reason: RemovalReason::StaleTimeout,
+            ..
+        }
+    )));
+}
+
+#[test]
+fn pid_reuse_removes_entire_tree_but_alive_active_nodes_persist() {
+    let mut pal = MockPlatform::new("test");
+    pal.processes.insert(
+        10,
+        ProcessInfo {
+            pid: 10,
+            parent_pid: None,
+            name: "test".into(),
+            process_start_id: Some(1),
+        },
+    );
+    let mut e = Engine::default();
+    let mut s = signal("r", 0, TurnStarted);
+    s.process_start_id = Some(1);
+    e.apply(s, 0);
+    e.reconcile(1800000, &pal);
+    assert!(e.node(ROOT).unwrap().stale);
+    root(
+        &mut e,
+        1800001,
+        SubagentSpawned {
+            child_id: "c".into(),
+            role_hint: None,
+        },
+    );
+    pal.processes.get_mut(&10).unwrap().process_start_id = Some(2);
+    let ev = e.reconcile(1800002, &pal);
+    assert_eq!(ev.len(), 2);
+    assert!(ev.iter().all(|v| matches!(
+        v.kind,
+        WatchEventKind::NodeRemoved {
+            reason: RemovalReason::ProcessExited,
+            ..
+        }
+    )));
+    assert_eq!(e.node_count(), 0);
+}

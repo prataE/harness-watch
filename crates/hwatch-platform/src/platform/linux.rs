@@ -66,7 +66,14 @@ impl ProcessInspector for NativePlatform {
         else {
             return String::new();
         };
-        format!("linux:{}:{inode}", boot.trim())
+        // /proc/<pid>/stat start ticks are relative to the reader's time namespace.
+        match fs::read_link("/proc/self/ns/time") {
+            Ok(time) => format!("linux:{}:{inode}:{}", boot.trim(), time.display()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                format!("linux:{}:{inode}", boot.trim())
+            }
+            Err(_) => String::new(),
+        }
     }
 
     fn check_liveness(&self, pid: u32, expected_start_id: Option<u64>) -> ProcessLiveness {
@@ -82,6 +89,14 @@ impl ProcessInspector for NativePlatform {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn namespace_includes_time_namespace_when_available() {
+        if let Ok(time) = fs::read_link("/proc/self/ns/time") {
+            let id = NativePlatform::new().unwrap().pid_namespace_id();
+            assert!(id.ends_with(&format!(":{}", time.display())));
+        }
+    }
 
     #[test]
     fn sigterm_notifies_an_isolated_daemon() {
