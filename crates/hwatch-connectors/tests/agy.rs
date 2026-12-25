@@ -300,3 +300,54 @@ fn statusline_model_priority() {
         assert_eq!(signals[0].model.as_deref(), expected);
     }
 }
+
+#[test]
+fn successful_tool_results_append_child_lifecycle_signals() {
+    let ctx = ParseContext {
+        observed_at_ms: 42,
+        ..Default::default()
+    };
+    let parse = |call, error| {
+        let raw = json!({"conversationId":"r","toolCall":call,"result":"Created the following subagent:\n{\"conversationId\":\"c\"}\n","error":error});
+        let signals = Agy
+            .parse_hook(Some("PostToolUse"), &raw.to_string(), &ctx)
+            .unwrap();
+        assert!(
+            signals
+                .iter()
+                .all(|s| s.observed_at_ms == 42 && s.source == hwatch_protocol::SignalSource::Hook)
+        );
+        assert!(matches!(signals[0].kind, Kind::ToolFinished { .. }));
+        signals
+            .into_iter()
+            .skip(1)
+            .map(|s| s.kind)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        parse(
+            json!({"name":"invoke_subagent","args":{"Role":"research"}}),
+            ""
+        ),
+        [Kind::SubagentSpawned {
+            child_id: "c".into(),
+            role_hint: Some("research".into())
+        }]
+    );
+    let kill = json!({"name":"manage_subagents","args":{"Action":"kill","ConversationIds":["c"," ",null,"d"]}});
+    assert!(parse(kill.clone(), "failed").is_empty());
+    assert_eq!(
+        parse(kill, ""),
+        ["c", "d"].map(|id| Kind::SubagentFinished {
+            child_id: id.into(),
+            ok: true
+        })
+    );
+    assert_eq!(
+        parse(
+            json!({"name":"manage_subagents","args":{"Action":"kill_all"}}),
+            ""
+        ),
+        [Kind::SubagentsCleared]
+    );
+}

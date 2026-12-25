@@ -604,11 +604,10 @@ fn two_tracks_do_not_double_count_or_invent_children() {
     child.kind = stop();
     child.observed_at_ms = 6;
     let events = e.apply(child, 6);
-    assert!(
-        events
-            .iter()
-            .any(|v| matches!(&v.kind, WatchEventKind::SubagentFinished { ok: true, .. }))
-    );
+    assert!(!events.iter().any(|v| matches!(
+        &v.kind,
+        WatchEventKind::SubagentFinished { .. } | WatchEventKind::NodeRemoved { .. }
+    )));
     assert_eq!(e.node(ROOT).unwrap().state, Done);
     assert_eq!(e.node(ROOT).unwrap().active_subagents, 0);
 }
@@ -793,4 +792,270 @@ fn statusline_model_only_fills_missing_evidence() {
         assert_eq!(node.state, expected);
         assert_eq!(node.model.as_deref(), Some(execution));
     }
+}
+
+#[test]
+fn stop_sleeps_and_wake_reuses_the_child_until_explicit_close() {
+    let mut e = immediate();
+    root(&mut e, 0, status(None, false, 1));
+    let mut child = signal("c", 1, TurnStarted);
+    child.root_session_id = Some("r".into());
+    e.apply(child.clone(), 1);
+    assert_eq!(root(&mut e, 2, stop()), Delegating);
+    child.kind = stop();
+    child.observed_at_ms = 3;
+    e.apply(child.clone(), 3);
+    assert_eq!(e.node(ROOT).unwrap().state, Done);
+    assert_eq!(e.node(ROOT).unwrap().active_subagents, 0);
+    assert_eq!(e.node("test:host:c").unwrap().state, Done);
+    root(
+        &mut e,
+        4,
+        SubagentSpawned {
+            child_id: "c".into(),
+            role_hint: None,
+        },
+    );
+    assert_eq!(e.node(ROOT).unwrap().active_subagents, 0);
+    e.tick(5003);
+    assert_eq!(e.node("test:host:c").unwrap().state, Idle);
+    for (t, activity) in [(5004, TurnStarted), (5006, tool())] {
+        child.kind = activity;
+        child.observed_at_ms = t;
+        let events = e.apply(child.clone(), t);
+        assert!(
+            !events
+                .iter()
+                .any(|v| matches!(v.kind, WatchEventKind::SubagentSpawned { .. }))
+        );
+        assert_eq!(e.node(ROOT).unwrap().active_subagents, 1);
+        child.kind = stop();
+        child.observed_at_ms = t + 1;
+        e.apply(child.clone(), t + 1);
+    }
+    let close = SubagentFinished {
+        child_id: "c".into(),
+        ok: true,
+    };
+    assert!(
+        e.apply(signal("other", 5008, close.clone()), 5008)
+            .is_empty()
+    );
+    let events = e.apply(signal("r", 5008, close), 5008);
+    assert!(
+        matches!(&events[0].kind,WatchEventKind::SubagentFinished{child_id,ok:true,..} if child_id=="test:host:c")
+    );
+    assert!(
+        matches!(&events[1].kind,WatchEventKind::NodeRemoved{node_id, reason:RemovalReason::SessionEnded} if node_id=="test:host:c")
+    );
+    assert_eq!(e.node_count(), 1);
+}
+
+#[test]
+fn clear_closes_active_sleeping_and_failed_children_only_under_its_root() {
+    let mut e = immediate();
+    for (id, root_id) in [("a", "r"), ("b", "r"), ("c", "r"), ("d", "other")] {
+        let mut s = signal(id, 1, TurnStarted);
+        s.root_session_id = Some(root_id.into());
+        e.apply(s.clone(), 1);
+        if matches!(id, "b" | "c") {
+            s.kind = stop();
+            if let TurnFinished { has_error, .. } = &mut s.kind {
+                *has_error = id == "c";
+            }
+            s.observed_at_ms = 2;
+            e.apply(s, 2);
+        }
+    }
+    root(
+        &mut e,
+        3,
+        ToolFinished {
+            tool_name: "manage_subagents".into(),
+            tool_category: ToolCategory::Subagent,
+            ok: true,
+        },
+    );
+    let events = e.apply(signal("r", 3, SubagentsCleared), 3);
+    for (i, id) in ["test:host:a", "test:host:b", "test:host:c"]
+        .iter()
+        .enumerate()
+    {
+        assert!(
+            matches!(&events[i*2].kind,WatchEventKind::SubagentFinished{child_id,ok,..} if child_id==id && *ok==(i!=2))
+        );
+        assert!(
+            matches!(&events[i*2+1].kind,WatchEventKind::NodeRemoved{node_id,reason:RemovalReason::SessionEnded} if node_id==id)
+        );
+    }
+    assert_eq!(e.node(ROOT).unwrap().active_subagents, 0);
+    assert_ne!(e.node(ROOT).unwrap().state, Delegating);
+    assert_eq!(e.node("test:host:other").unwrap().active_subagents, 1);
+    assert_eq!(e.node_count(), 3);
+}
+
+#[test]
+fn parent_close_removes_children_with_later_hook_timestamps() {
+    for clear_all in [false, true] {
+        let mut e = immediate();
+        root(&mut e, 1, TurnStarted);
+        let mut child = signal("c", 200, TurnStarted);
+        child.root_session_id = Some("r".into());
+        e.apply(child, 201);
+        root(&mut e, 2, stop());
+        assert_eq!(e.node(ROOT).unwrap().state, Delegating);
+        let close = if clear_all {
+            SubagentsCleared
+        } else {
+            SubagentFinished {
+                child_id: "c".into(),
+                ok: true,
+            }
+        };
+        let events = e.apply(signal("r", 100, close), 202);
+        assert!(
+            matches!(&events[0].kind, WatchEventKind::SubagentFinished { child_id, .. }
+            if child_id == "test:host:c")
+        );
+        assert!(matches!(&events[1].kind, WatchEventKind::NodeRemoved {
+            node_id, reason: RemovalReason::SessionEnded
+        } if node_id == "test:host:c"));
+        assert!(e.node("test:host:c").is_none());
+        assert_eq!(e.node(ROOT).unwrap().active_subagents, 0);
+        assert_eq!(e.node(ROOT).unwrap().state, Done);
+    }
+}
+
+#[test]
+fn statusline_between_tool_result_and_close_preserves_both_updates() {
+    for close in [
+        SubagentFinished {
+            child_id: "c".into(),
+            ok: true,
+        },
+        SubagentsCleared,
+    ] {
+        let mut e = immediate();
+        let mut child = signal("c", 1, TurnStarted);
+        child.root_session_id = Some("r".into());
+        e.apply(child, 1);
+        root(
+            &mut e,
+            10,
+            ToolFinished {
+                tool_name: "manage_subagents".into(),
+                tool_category: ToolCategory::Subagent,
+                ok: true,
+            },
+        );
+        let mut snapshot = signal("r", 20, status(None, true, 1));
+        snapshot.pid = Some(42);
+        e.apply(snapshot, 20);
+        let events = e.apply(signal("r", 10, close), 21);
+        assert!(events.iter().any(|event| matches!(
+            &event.kind,
+            WatchEventKind::NodeRemoved { node_id, reason: RemovalReason::SessionEnded }
+                if node_id == "test:host:c"
+        )));
+        assert!(e.node("test:host:c").is_none());
+        let parent = e.node(ROOT).unwrap();
+        assert_eq!(parent.active_subagents, 0);
+        assert_eq!(parent.pid, Some(42));
+        assert_eq!(parent.state, NeedsAttention);
+        // The intervening snapshot remains the parent's observation watermark.
+        assert!(e.apply(signal("r", 15, tool()), 22).is_empty());
+    }
+}
+
+#[test]
+fn explicit_close_blocks_late_child_hooks_snapshots_and_spawn_results() {
+    for clear_all in [false, true] {
+        let mut e = immediate();
+        let mut child = signal("c", 1, TurnStarted);
+        child.root_session_id = Some("r".into());
+        e.apply(child.clone(), 1);
+        let close = if clear_all {
+            SubagentsCleared
+        } else {
+            SubagentFinished {
+                child_id: "c".into(),
+                ok: true,
+            }
+        };
+        e.apply(signal("r", 2, close.clone()), 2);
+        for (t, kind) in [
+            (1, SessionStarted),
+            (3, TurnStarted),
+            (4, tool()),
+            (5, stop()),
+        ] {
+            child.observed_at_ms = t;
+            child.kind = kind;
+            assert!(e.apply(child.clone(), 10).is_empty());
+        }
+        let mut snapshot = signal("c", 6, status(Some(Thinking), false, 0));
+        snapshot.root_session_id = Some("r".into());
+        assert!(e.apply(snapshot, 10).is_empty());
+        assert!(
+            e.apply(
+                signal(
+                    "r",
+                    7,
+                    SubagentSpawned {
+                        child_id: "c".into(),
+                        role_hint: None
+                    }
+                ),
+                10
+            )
+            .is_empty()
+        );
+        let duplicate = e.apply(signal("r", 8, close), 10);
+        assert!(!duplicate.iter().any(|e| matches!(
+            e.kind,
+            WatchEventKind::SubagentFinished { .. } | WatchEventKind::NodeRemoved { .. }
+        )));
+        assert_eq!(e.node_count(), 1);
+        assert_eq!(e.node(ROOT).unwrap().active_subagents, 0);
+
+        // The closed key does not prevent a different child or provider from starting.
+        child.session_id = "fresh".into();
+        child.observed_at_ms = 9;
+        child.kind = TurnStarted;
+        e.apply(child.clone(), 11);
+        assert_eq!(e.node(ROOT).unwrap().active_subagents, 1);
+        child.session_id = "c".into();
+        child.provider = "other".into();
+        assert!(!e.apply(child, 12).is_empty());
+    }
+}
+
+#[test]
+fn reconcile_expires_closed_session_markers() {
+    let mut e = Engine::new(EngineConfig {
+        min_hold_ms: 0,
+        remove_after_ms: 100,
+        ..Default::default()
+    });
+    let mut child = signal("c", 1, TurnStarted);
+    child.root_session_id = Some("r".into());
+    e.apply(child.clone(), 1);
+    e.apply(
+        signal(
+            "r",
+            2,
+            SubagentFinished {
+                child_id: "c".into(),
+                ok: true,
+            },
+        ),
+        2,
+    );
+    e.reconcile(101, &MockPlatform::new("test"));
+    child.observed_at_ms = 101;
+    assert!(e.apply(child.clone(), 101).is_empty());
+    e.reconcile(102, &MockPlatform::new("test"));
+    child.observed_at_ms = 102;
+    assert!(!e.apply(child, 102).is_empty());
+    assert_eq!(e.node(ROOT).unwrap().active_subagents, 1);
 }

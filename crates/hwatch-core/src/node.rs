@@ -7,6 +7,7 @@ pub(super) struct Node {
     pub view: AgentNode,
     pub start_id: Option<u64>,
     pub seen_at: u64,
+    // Active children only. A sleeping child keeps its root_id in the node map.
     pub confirmed_children: BTreeSet<String>,
     pub turn_epoch: u64,
     pub telemetry: Telemetry,
@@ -177,6 +178,21 @@ impl Node {
             }
             _ => {}
         }
+    }
+
+    pub fn turn_ended(&self) -> bool {
+        self.root_turn_ended
+    }
+
+    pub fn deactivate_child(&mut self, id: &str) -> bool {
+        if !self.confirmed_children.remove(id) {
+            return false;
+        }
+        // Retire this child's share of an older count until the next snapshot.
+        // Keep any anonymous workers reported alongside the known children.
+        self.telemetry.reported_subagent_count =
+            self.telemetry.reported_subagent_count.saturating_sub(1);
+        true
     }
 
     pub fn child_lost(&mut self, now: u64) {

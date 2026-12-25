@@ -8,6 +8,8 @@ use node::Node;
 pub use node::is_confirmed_done;
 use std::collections::BTreeMap;
 
+const MAX_CLOSED_CHILDREN: usize = 4096;
+
 #[derive(Debug, Clone)]
 pub struct EngineConfig {
     pub min_hold_ms: u64,
@@ -53,6 +55,9 @@ pub struct Telemetry {
 pub struct Engine {
     config: EngineConfig,
     nodes: BTreeMap<String, Node>,
+    /// Explicitly closed child sessions. This prevents late Hook observations
+    /// from recreating a session after the parent has killed it.
+    closed_children: BTreeMap<String, u64>,
     seq: u64,
 }
 
@@ -146,34 +151,64 @@ impl Engine {
         if s.schema_version != SCHEMA_VERSION || s.session_id.trim().is_empty() {
             return vec![];
         }
+        self.purge_closed_children(now_ms);
         let id = key(&s, &s.session_id);
+        if self.closed_children.contains_key(&id) {
+            return vec![];
+        }
         let existing = self.nodes.get(&id);
-        if existing.is_some_and(|n| !n.accepts(&s, &self.config)) {
+        // A newer statusline can arrive between ToolFinished and its close.
+        // Keep the topology change without replaying stale parent metadata.
+        let accept_observation = existing.is_none_or(|n| n.accepts(&s, &self.config));
+        if !accept_observation
+            && !matches!(
+                s.kind,
+                Signal::SubagentFinished { .. } | Signal::SubagentsCleared
+            )
+        {
             return vec![];
         }
         let mut changes = vec![];
         let explicit = match &s.kind {
             Signal::SubagentSpawned { child_id, .. }
             | Signal::SubagentFinished { child_id, .. } => {
-                if child_id.is_empty() || s.source != SignalSource::Hook {
+                if child_id.trim().is_empty() || s.source != SignalSource::Hook {
                     return vec![];
                 }
                 let child = key(&s, child_id);
-                if child == id
-                    || self.nodes.get(&child).is_some_and(|c| {
-                        !c.accepts_time(&s)
-                            || c.view.root_id.as_ref().is_some_and(|root| root != &id)
-                    })
-                {
+                if self.closed_children.contains_key(&child) {
                     return vec![];
                 }
-                if matches!(s.kind, Signal::SubagentFinished { .. })
-                    && !existing.is_some_and(|n| n.confirmed_children.contains(&child))
-                {
+                let candidate = self.nodes.get(&child);
+                if child == id {
+                    return vec![];
+                }
+                if let Some(candidate) = candidate {
+                    if candidate
+                        .view
+                        .root_id
+                        .as_ref()
+                        .is_some_and(|root| root != &id)
+                    {
+                        return vec![];
+                    }
+                    // Explicit parent close is authoritative even when the
+                    // child's last Hook observation arrived later.
+                    if matches!(s.kind, Signal::SubagentSpawned { .. })
+                        && !candidate.accepts_time(&s)
+                    {
+                        return vec![];
+                    }
+                }
+                let registered = candidate.is_some_and(|c| c.view.root_id.as_ref() == Some(&id))
+                    || existing.is_some_and(|r| r.confirmed_children.contains(&child));
+                // A delayed invocation result must not wake a child that already stopped.
+                if registered == matches!(s.kind, Signal::SubagentSpawned { .. }) {
                     return vec![];
                 }
                 Some(child)
             }
+            Signal::SubagentsCleared if s.source != SignalSource::Hook => return vec![],
             _ => None,
         };
         let prev = existing.map(|n| n.view.clone());
@@ -181,7 +216,7 @@ impl Engine {
             .nodes
             .entry(id.clone())
             .or_insert_with(|| Node::new(&s, id.clone(), now_ms));
-        if s.source == SignalSource::Hook {
+        if accept_observation && s.source == SignalSource::Hook {
             if node.view.root_id.is_none() {
                 node.view.root_id = s
                     .root_session_id
@@ -197,14 +232,41 @@ impl Engine {
                 node.view.parent_id = Some(key(&s, p));
             }
         }
-        let attention = node.reduce(&s, now_ms, &self.config);
+        let attention = if accept_observation {
+            node.reduce(&s, now_ms, &self.config)
+        } else {
+            None
+        };
         let root = node.view.root_id.clone();
-        if let Some(child) = explicit {
-            let finish = match s.kind {
-                Signal::SubagentFinished { ok, .. } => Some(ok),
-                _ => None,
-            };
-            self.child_change(&s, &id, &child, finish, now_ms, &mut changes);
+        let stopped = node.turn_ended();
+        match (&s.kind, explicit) {
+            (Signal::SubagentSpawned { .. }, Some(child)) => {
+                let c = self
+                    .nodes
+                    .entry(child.clone())
+                    .or_insert_with(|| Node::new(&s, child.clone(), now_ms));
+                c.view.root_id = Some(id.clone());
+                self.activate_child(&s, &id, &child, now_ms, true, &mut changes);
+            }
+            (Signal::SubagentFinished { ok, .. }, Some(child)) => {
+                self.close_child(&id, child, *ok, now_ms, &mut changes);
+                self.nodes.get_mut(&id).unwrap().recount(now_ms);
+            }
+            (Signal::SubagentsCleared, _) => {
+                let children: Vec<_> = self
+                    .nodes
+                    .values()
+                    .filter(|n| n.view.root_id.as_ref() == Some(&id))
+                    .map(|n| n.view.id.clone())
+                    .collect();
+                for child in children {
+                    self.close_child(&id, child, true, now_ms, &mut changes);
+                }
+                let r = self.nodes.get_mut(&id).unwrap();
+                r.telemetry.reported_subagent_count = 0;
+                r.recount(now_ms);
+            }
+            _ => {}
         }
         self.publish(&id, prev.as_ref(), now_ms, &mut changes);
         if let Some(reason) = attention {
@@ -214,29 +276,21 @@ impl Engine {
             });
         }
         if let Some(root) = root
+            && accept_observation
             && s.source == SignalSource::Hook
         {
-            let finish = match s.kind {
-                Signal::TurnFinished {
-                    reason,
-                    has_error,
-                    fully_idle,
-                    continuation_active,
-                } if has_error
-                    || matches!(reason, TurnEndReason::Error | TurnEndReason::UserCanceled)
-                    || (fully_idle && !continuation_active) =>
-                {
-                    Some(is_confirmed_done(
-                        reason,
-                        has_error,
-                        fully_idle,
-                        continuation_active,
-                    ))
-                }
-                _ => None,
-            };
             let before = self.node(&root).cloned();
-            self.child_change(&s, &root, &id, finish, now_ms, &mut changes);
+            let registered = prev.as_ref().and_then(|n| n.root_id.as_ref()) == Some(&root);
+            if stopped {
+                if let Some(r) = self.nodes.get_mut(&root)
+                    && r.deactivate_child(&id)
+                {
+                    r.touch(now_ms);
+                    r.recount(now_ms);
+                }
+            } else {
+                self.activate_child(&s, &root, &id, now_ms, !registered, &mut changes);
+            }
             if self.nodes.contains_key(&root) {
                 self.publish(&root, before.as_ref(), now_ms, &mut changes);
             }
@@ -244,59 +298,77 @@ impl Engine {
         self.emit(changes, now_ms)
     }
 
-    fn child_change(
+    fn activate_child(
         &mut self,
         s: &NormalizedSignal,
         root: &str,
         child: &str,
-        finish: Option<bool>,
+        now: u64,
+        first_seen: bool,
+        changes: &mut Vec<Delta>,
+    ) {
+        let r = self
+            .nodes
+            .entry(root.into())
+            .or_insert_with(|| Node::new(s, root.into(), now));
+        if !r.confirmed_children.insert(child.into()) {
+            return;
+        }
+        r.touch(now);
+        r.recount(now);
+        if first_seen {
+            let c = &self.nodes[child].view;
+            changes.push(Delta::SubagentSpawned {
+                root_id: root.into(),
+                parent_id: c.parent_id.clone(),
+                child: c.clone(),
+            });
+        }
+    }
+
+    fn close_child(
+        &mut self,
+        root: &str,
+        child: String,
+        ok: bool,
         now: u64,
         changes: &mut Vec<Delta>,
     ) {
-        if let Some(ok) = finish {
-            if !self
-                .nodes
-                .get_mut(root)
-                .is_some_and(|r| r.confirmed_children.remove(child))
-            {
-                return;
-            }
-            let parent_id = self.node(child).and_then(|c| c.parent_id.clone());
-            changes.push(Delta::SubagentFinished {
-                root_id: root.into(),
-                parent_id,
-                child_id: child.into(),
-                ok,
-            });
-            if matches!(s.kind, Signal::SubagentFinished { .. }) {
-                self.nodes.remove(child);
-                changes.push(Delta::NodeRemoved {
-                    node_id: child.into(),
-                    reason: RemovalReason::SessionEnded,
-                });
-            }
-        } else {
-            let r = self
-                .nodes
-                .entry(root.into())
-                .or_insert_with(|| Node::new(s, root.into(), now));
-            if !r.confirmed_children.insert(child.into()) {
-                return;
-            }
-            let c = self
-                .nodes
-                .entry(child.into())
-                .or_insert_with(|| Node::new(s, child.into(), now));
-            c.view.root_id = Some(root.into());
-            changes.push(Delta::SubagentSpawned {
-                root_id: root.into(),
-                parent_id: c.view.parent_id.clone(),
-                child: c.view.clone(),
-            });
+        self.nodes.get_mut(root).unwrap().deactivate_child(&child);
+        let node = self.nodes.remove(&child);
+        self.remember_closed_child(child.clone(), now);
+        changes.push(Delta::SubagentFinished {
+            root_id: root.into(),
+            ok: ok
+                && !node
+                    .as_ref()
+                    .is_some_and(|c| c.view.state == AgentState::Error),
+            parent_id: node.and_then(|c| c.view.parent_id),
+            child_id: child.clone(),
+        });
+        changes.push(Delta::NodeRemoved {
+            node_id: child,
+            reason: RemovalReason::SessionEnded,
+        });
+    }
+
+    fn remember_closed_child(&mut self, child: String, now: u64) {
+        self.closed_children
+            .insert(child, now.saturating_add(self.config.remove_after_ms));
+        if self.closed_children.len() > MAX_CLOSED_CHILDREN {
+            let oldest = self
+                .closed_children
+                .iter()
+                .min_by_key(|(_, expires_at)| *expires_at)
+                .map(|(id, _)| id.clone())
+                .unwrap();
+            self.closed_children.remove(&oldest);
         }
-        let r = self.nodes.get_mut(root).unwrap();
-        r.touch(now);
-        r.recount(now);
+    }
+
+    fn purge_closed_children(&mut self, now: u64) {
+        self.closed_children
+            .retain(|_, expires_at| *expires_at > now);
     }
 
     fn publish(
@@ -338,6 +410,7 @@ impl Engine {
     }
 
     pub fn reconcile(&mut self, now_ms: u64, inspector: &dyn ProcessInspector) -> Vec<WatchEvent> {
+        self.purge_closed_children(now_ms);
         let local = inspector.pid_namespace_id();
         let mut changes = vec![];
         let mut removed = BTreeMap::new();

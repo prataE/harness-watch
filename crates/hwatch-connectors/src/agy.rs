@@ -49,6 +49,52 @@ fn signal(
     }
 }
 
+fn spawned_id(result: &Value) -> Option<String> {
+    // agy prefixes the JSON object with a human-readable success message.
+    if let Some(message) = result.as_str() {
+        let start = message.find('{')?;
+        let object = serde_json::Deserializer::from_str(&message[start..])
+            .into_iter::<Value>()
+            .next()?
+            .ok()?;
+        return text(&object["conversationId"]).map(str::to_owned);
+    }
+    text(&result["conversationId"]).map(str::to_owned)
+}
+
+fn child_signals(v: &Value, mut emit: impl FnMut(Kind)) {
+    let call = &v["toolCall"];
+    let args = &call["args"];
+    match text(&call["name"]) {
+        Some("invoke_subagent") => {
+            if let Some(child_id) = spawned_id(&v["result"]) {
+                emit(Kind::SubagentSpawned {
+                    child_id,
+                    role_hint: text(&args["Role"]).map(str::to_owned),
+                });
+            }
+        }
+        Some("manage_subagents") => match text(&args["Action"]) {
+            Some("kill") => {
+                for child_id in args["ConversationIds"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(text)
+                {
+                    emit(Kind::SubagentFinished {
+                        child_id: child_id.into(),
+                        ok: true,
+                    });
+                }
+            }
+            Some("kill_all") => emit(Kind::SubagentsCleared),
+            _ => {}
+        },
+        _ => {}
+    }
+}
+
 impl HarnessConnector for Agy {
     fn provider_id(&self) -> &'static str {
         "agy"
@@ -137,7 +183,12 @@ impl HarnessConnector for Agy {
             },
             _ => return Ok(vec![]),
         };
-        Ok(vec![signal(&v, id, ctx, SignalSource::Hook, kind)])
+        let hook = |kind| signal(&v, id, ctx, SignalSource::Hook, kind);
+        let mut signals = vec![hook(kind)];
+        if event == "PostToolUse" && !has_error {
+            child_signals(&v, |kind| signals.push(hook(kind)));
+        }
+        Ok(signals)
     }
     fn parse_statusline(&self, raw: &str, ctx: &ParseContext) -> io::Result<Vec<NormalizedSignal>> {
         let v: Value = serde_json::from_str(raw)?;

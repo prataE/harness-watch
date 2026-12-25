@@ -128,6 +128,7 @@ pub enum NormalizedSignalKind {
         child_id: String,
         ok: bool,
     },
+    SubagentsCleared,
     AttentionRequired {
         reason: AttentionReason,
     },
